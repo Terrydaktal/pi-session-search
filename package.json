@@ -1,0 +1,15 @@
+{
+  "name": "pi-session-search",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "description": "Indexed local Pi session history search",
+  "exports": {
+    ".": "./session-search/index.mjs"
+  },
+  "pi": {
+    "extensions": [
+      "./session-search/index.mjs"
+    ]
+  }
+}
