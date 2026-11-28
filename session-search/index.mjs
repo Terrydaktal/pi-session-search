@@ -5,6 +5,7 @@ import { Worker } from "node:worker_threads";
 
 const LEGACY_TOOL_NAME = "session_search";
 const TOOL_NAME = "pi_session_search";
+const registeredSessionSearch = new WeakSet();
 
 const MAX_OUTPUT_BYTES = 24 * 1024;
 const MAX_CHARS = 16000;
@@ -38,8 +39,10 @@ export function validateSearchParams(params) {
 }
 
 export function indexPath(sourceRoot) {
-  const state = process.env.QWEN_SESSION_SEARCH_DIR ?? join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"),
-    "qwen-r9700", "transcript-index");
+  const state =
+    process.env.PI_SESSION_SEARCH_DIR ??
+    process.env.QWEN_SESSION_SEARCH_DIR ??
+    join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "pi-search-tools", "transcript-index");
   const identity = createHash("sha256").update(resolve(sourceRoot)).digest("hex");
   return join(state, `${identity}.sqlite`);
 }
@@ -124,6 +127,10 @@ export function renderSearchResult(result) {
 }
 
 export default function sessionSearch(pi) {
+  if (pi && typeof pi === "object") {
+    if (registeredSessionSearch.has(pi)) return;
+    registeredSessionSearch.add(pi);
+  }
   const clients = new Map();
   pi.on("session_start", () => {
     const active = pi.getActiveTools();

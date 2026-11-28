@@ -69,10 +69,10 @@ compaction, run a second summarizer or search after every compaction.
 ## Persistence and source changes
 
 The default database directory is
-`$XDG_STATE_HOME/qwen-r9700/transcript-index`, falling back to
-`~/.local/state/qwen-r9700/transcript-index`. Each session directory receives a
-separate database. `QWEN_SESSION_SEARCH_DIR` overrides the private index directory.
-Deleting a derived index permits rebuilding it from JSONL; it does not remove
+`$XDG_STATE_HOME/pi-search-tools/transcript-index`, falling back to
+`~/.local/state/pi-search-tools/transcript-index`. Each session directory receives a
+separate database. `PI_SESSION_SEARCH_DIR` (or the legacy alias `QWEN_SESSION_SEARCH_DIR`)
+overrides the private index directory. Deleting a derived index permits rebuilding it from JSONL; it does not remove
 conversation history. Do not delete the original transcript to clear an index.
 
 The index authenticates retrieved source records with their byte offsets and
@@ -96,19 +96,22 @@ contentless-delete support, as provided by the pinned host/VM runtime.
 
 | File | Responsibility |
 | --- | --- |
-| `integrations/pi/qwen-session-index.mjs` | Contentless FTS5 index, source verification, branches, search and expansion. |
-| `integrations/pi/qwen-session-search-worker.mjs` | Index refresh and query execution outside the UI thread. |
-| `integrations/pi/qwen-session-search.mjs` | Pi tool schema, lifecycle, cancellation and bounded rendering. |
-| `tests/test_session_index.mjs` | Synthetic storage, retrieval and filesystem regressions. |
-| `tests/test_session_search.mjs` | Worker, tool, cancellation, scope and output regressions. |
-| `tests/test_session_search_sdk.mjs` | Actual pinned Pi registration, compaction and tool execution. |
+| `session-search/transcript-index.mjs` | Contentless FTS5 index, source verification, branches, search and expansion. |
+| `session-search/worker.mjs` | Index refresh and query execution outside the UI thread. |
+| `session-search/index.mjs` | Pi tool schema, lifecycle, cancellation and bounded rendering. |
+| `test/session-index.test.mjs` | Synthetic storage, retrieval and filesystem regressions. |
+| `test/session-search.test.mjs` | Worker, tool, cancellation, scope and output regressions. |
+| `test/session-search-sdk.test.mjs` | Actual pinned Pi registration, compaction and tool execution. |
 
 Run the focused CPU checks with:
 
 ```sh
-node --test tests/test_session_index.mjs tests/test_session_search.mjs tests/test_session_search_sdk.mjs
+node --test test/session-index.test.mjs test/session-search.test.mjs test/session-search-sdk.test.mjs
 ```
 
-These checks use synthetic sessions, not private chats or GPU inference. The
-normal launcher and Pi-opsec package load the tool. Relaunch an existing Pi
-process to load the installed extension; no model-server restart is needed.
+These checks use synthetic sessions, not private chats or GPU inference. Loading
+`pi-search-tools/index.ts` registers `pi_session_search` alongside the web tools;
+loading `pi-search-tools/session-search/index.mjs` directly registers only
+`pi_session_search` with zero Chromium or `chatbot` dependencies. Relaunch an
+existing Pi process (or run `/reload`) to load the updated extension; no
+model-server restart is needed.
