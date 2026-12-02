@@ -110,8 +110,7 @@ node --test test/session-index.test.mjs test/session-search.test.mjs test/sessio
 ```
 
 These checks use synthetic sessions, not private chats or GPU inference. Loading
-`pi-search-tools/index.ts` registers `pi_session_search` alongside the web tools;
-loading `pi-search-tools/session-search/index.mjs` directly registers only
-`pi_session_search` with zero Chromium or `chatbot` dependencies. Relaunch an
+`pi-session-search` registers only `pi_session_search`, with zero Chromium or
+`chatbot` dependencies. Relaunch an
 existing Pi process (or run `/reload`) to load the updated extension; no
 model-server restart is needed.
