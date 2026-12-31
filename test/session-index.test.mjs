@@ -80,6 +80,21 @@ test("indexes Unicode, unredacted thinking, tool arguments/results and summaries
   assert.equal(f.search("archive", { roles: ["summary"] }).matches[0].entryId, "c");
 });
 
+test("expands a late search hit and pages the same entry without splitting Unicode", (t) => {
+  const body = "😀".repeat(9200) + " marker-at-the-end " + "fin ".repeat(120);
+  const f = fixture(t, [message("one", null, "user", body)]);
+  f.index.sync([f.file]);
+  const [match] = f.search("marker-at-the-end", { mode: "literal", maxChars: 256 }).matches;
+  assert.match(match.text, /marker-at-the-end/);
+  const read = (entryOffset) => f.index.search({ sessionFile: f.file, aroundEntryId: "one",
+    entryOffset, maxChars: 256, window: 0 }).matches[0];
+  const page = read(match.charStart);
+  assert.match(page.text, /marker-at-the-end/);
+  assert.equal(page.text, body.slice(page.charStart, page.charEnd));
+  assert.equal(read(page.charEnd).text, body.slice(page.charEnd, page.charEnd + 256));
+  assert.equal(read(3).text.startsWith("😀"), true);
+});
+
 test("incremental appends defer partial JSONL lines and do not reparse unchanged files", (t) => {
   const f = fixture(t, [message("a", null, "user", "firstword")]);
   f.index.sync([f.file]);
@@ -142,6 +157,7 @@ test("default ancestors include compacted history while alternate branches requi
   assert.ok(all.matches.filter((match) => match.entryId !== "b").every((match) => !match.alternateBranch));
   assert.deepEqual(new Set(f.search("topic", { leafId: "b", limit: 10 }).matches.map((match) => match.entryId)), new Set(["a", "b"]));
   assert.deepEqual(f.index.search({ sessionFile: f.file, aroundEntryId: "summary", window: 1 }).matches.map((match) => match.entryId), ["c", "summary", "d"]);
+  assert.deepEqual(f.index.search({ sessionFile: f.file, aroundEntryId: "summary", window: 1, maxChars: 1 }).matches.map((match) => match.entryId), ["summary"]);
   assert.deepEqual(f.index.search({ sessionFile: f.file, aroundEntryId: "summary", window: 0 }).matches.map((match) => match.entryId), ["summary"]);
   assert.deepEqual(f.index.search({ sessionFile: f.file, aroundEntryId: "b", includeBranches: true, window: 1 }).matches.map((match) => match.entryId), ["a", "b"]);
   assert.equal(f.search("topic", { leafId: "missing" }).warnings.length, 1);

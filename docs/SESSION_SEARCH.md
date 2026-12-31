@@ -37,6 +37,12 @@ The model can call these operations:
 {"around_entry_id":"ENTRY_ID_FROM_RESULT","session_file":"SESSION_FILE_FROM_RESULT","window":2}
 ```
 
+For long entries, set `entry_offset` to the first offset shown beside a search
+excerpt to expand at that text. For the next page, use the end offset from the
+expanded page. Offsets count UTF-16 code units. Supplying an offset defaults
+to reading only that entry. Expansions keep the requested entry within the
+result limit and share a budget of 6,000 code units across selected excerpts.
+
 The default `words` mode requires all query words and uses BM25 relevance
 ranking. `fts` accepts SQLite phrases, Boolean operators and proximity queries.
 `literal` checks an exact, case-sensitive substring in original text; use it for

@@ -25,14 +25,17 @@ parentPort.on("message", ({ id, params, sessionFile, leafId }) => {
     let refresh = index.sync(files, refreshOptions);
     const refreshed = performance.now();
     parentPort.postMessage({ id, event: "progress", phase: "search" });
+    const window = params.window ?? (params.entry_offset === undefined ? 2 : 0);
     const query = {
       query: params.query, mode: params.mode ?? "words",
-      limit: params.limit ?? (params.around_entry_id ? 2 * (params.window ?? 2) + 1 : 3),
+      limit: params.limit ?? (params.around_entry_id ? 2 * window + 1 : 3),
       sessionFile: project ? undefined : selected,
       leafId: !project && selected === current ? leafId : undefined,
       includeBranches: params.include_branches === true, roles: params.roles,
-      maxChars: params.max_chars ?? 6000, aroundEntryId: params.around_entry_id,
-      window: params.window ?? 2,
+      // Keep exact continuation pages, including non-ASCII text, below the
+      // rendered tool's 24 KiB transport limit.
+      maxChars: Math.min(params.max_chars ?? 6000, params.around_entry_id ? 6000 : 16000),
+      aroundEntryId: params.around_entry_id, entryOffset: params.entry_offset, window,
     };
     let result = index.search(query);
     // A writer may replace a source between refresh and hydration. Refresh once
@@ -43,7 +46,7 @@ parentPort.on("message", ({ id, params, sessionFile, leafId }) => {
         parsedEntries: refresh.parsedEntries + retry.parsedEntries, removedFiles: refresh.removedFiles + retry.removedFiles };
       result = index.search(query);
     }
-    parentPort.postMessage({ id, result: { ...result, refresh,
+    parentPort.postMessage({ id, result: { ...result, refresh, anchorEntryId: params.around_entry_id,
       timings: { refreshMs: refreshed - started, searchMs: performance.now() - refreshed } } });
   } catch (error) {
     parentPort.postMessage({ id, error: { name: error.name, message: error.message } });

@@ -133,14 +133,16 @@ function matchPosition(text, query, mode) {
   return 0;
 }
 
-function excerpt(text, position, budget) {
-  let start = text.length <= budget ? 0 : Math.max(0, position - Math.floor(budget / 3));
-  start = Math.min(start, Math.max(0, text.length - budget));
+function excerpt(text, position, budget, offset) {
+  let start = offset === undefined
+    ? Math.min(Math.max(0, position - Math.floor(budget / 3)), Math.max(0, text.length - budget))
+    : Math.min(offset, text.length);
   let end = Math.min(text.length, start + budget);
   // Never return half a UTF-16 surrogate pair.
   if (start && /[\uDC00-\uDFFF]/.test(text[start])) start++;
   if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
-  return { text: text.slice(start, end), charStart: start, charEnd: end, truncated: start > 0 || end < text.length };
+  return { text: text.slice(start, end), charStart: start, charEnd: end, charTotal: text.length,
+    truncated: start > 0 || end < text.length };
 }
 
 /** Disposable search postings and graph metadata; JSONL remains authoritative. */
@@ -366,7 +368,7 @@ export class TranscriptIndex {
   }
 
   _search({ query, mode = "words", limit = 3, sessionFile, leafId, includeBranches = false, roles,
-    maxChars = 6000, aroundEntryId, window = 2 } = {}) {
+    maxChars = 6000, aroundEntryId, window = 2, entryOffset } = {}) {
     this._open();
     if (!["words", "fts", "literal"].includes(mode) || !Number.isInteger(limit) || limit < 1 || limit > 10 ||
         !Number.isInteger(maxChars) || maxChars < 1 || maxChars > MAX_CHARS ||
@@ -376,6 +378,9 @@ export class TranscriptIndex {
     if (aroundEntryId !== undefined && (typeof aroundEntryId !== "string" || !aroundEntryId || !sessionFile)) throw new Error("aroundEntryId requires a sessionFile");
     if (!aroundEntryId && (typeof query !== "string" || !query.trim() || query.length > 2048)) throw new Error("query must contain 1–2048 characters");
     if (aroundEntryId && query !== undefined) throw new Error("use query or aroundEntryId, not both");
+    if (entryOffset !== undefined && (!aroundEntryId || !Number.isSafeInteger(entryOffset) || entryOffset < 0)) {
+      throw new Error("entryOffset requires aroundEntryId and a nonnegative integer");
+    }
     const source = sessionFile === undefined ? undefined : this._path(sessionFile, true);
     let scopeFiles = source ? this.db.prepare("SELECT * FROM files WHERE path=?").all(source.path) : this.db.prepare("SELECT * FROM files ORDER BY path").all();
     if (source?.stat && !scopeFiles.length) scopeFiles = this.db.prepare("SELECT * FROM files WHERE dev=? AND ino=?").all(source.stat.dev, source.stat.ino);
@@ -398,15 +403,21 @@ export class TranscriptIndex {
         for (let current = target; current && !context.has(current.entryId); current = byId.get(current.parentId)) context.add(current.entryId);
         // Follow the selected branch after the target, without crossing to an alternate sibling.
         const tail = branch.has(target.entryId) ? entries.filter((entry) => branch.has(entry.entryId) && entry.byteOffset > target.byteOffset) : [];
-        const before = window ? entries.filter((entry) => context.has(entry.entryId) && entry.searchable && entry.entryId !== aroundEntryId).slice(-window) : [];
-        const after = tail.filter((entry) => entry.searchable).slice(0, window);
-        around.push(...before, ...(target.searchable ? [target] : []), ...after);
+        const eligible = entry => entry.searchable && (!roles || roles.includes(entry.role));
+        const before = window ? entries.filter(entry => context.has(entry.entryId) && eligible(entry) && entry.entryId !== aroundEntryId).slice(-window) : [];
+        const after = tail.filter(eligible).slice(0, window);
+        if (eligible(target)) around.push(target);
+        for (let offset = 0; offset < window; offset++) {
+          if (before.at(-1 - offset)) around.push(before.at(-1 - offset));
+          if (after[offset]) around.push(after[offset]);
+        }
       }
     }
     const columns = "e.*,f.path AS sessionFile,f.sessionId,f.dev,f.ino,f.size,f.mtime,f.ctime,s.alternate AS alternateBranch";
     let candidates;
     if (aroundEntryId) {
-      candidates = around.map((entry) => this.db.prepare(`SELECT ${columns},NULL AS rank FROM entries e JOIN files f ON f.id=e.fileId JOIN scope s ON s.id=e.id WHERE e.id=?`).get(entry.id)).filter(Boolean);
+      const findEntry = this.db.prepare(`SELECT ${columns},NULL AS rank FROM entries e JOIN files f ON f.id=e.fileId JOIN scope s ON s.id=e.id WHERE e.id=?`);
+      candidates = around.map((entry) => findEntry.get(entry.id)).filter(Boolean);
     } else if (mode === "literal") {
       candidates = this.db.prepare(`SELECT ${columns},NULL AS rank FROM entries e JOIN files f ON f.id=e.fileId JOIN scope s ON s.id=e.id ORDER BY f.path,e.byteOffset DESC`).iterate();
     } else {
@@ -426,11 +437,13 @@ export class TranscriptIndex {
     }
     if (hydrated.length > limit) state.truncated = true;
     let remaining = maxChars;
-    const selected = hydrated.slice(0, limit);
+    const selected = hydrated.slice(0, Math.min(limit, maxChars));
+    state.truncated ||= selected.length < hydrated.length;
     for (let index = 0; index < selected.length && remaining > 0; index++) {
       const { row, body } = selected[index];
       const budget = Math.max(1, Math.floor(remaining / (selected.length - index)));
-      const snippet = excerpt(body.text, aroundEntryId ? 0 : matchPosition(body.text, query, mode), budget);
+      const snippet = excerpt(body.text, aroundEntryId ? 0 : matchPosition(body.text, query, mode), budget,
+        row.entryId === aroundEntryId ? entryOffset : undefined);
       remaining -= snippet.text.length;
       state.matches.push({ sessionFile: row.sessionFile, sessionId: row.sessionId, entryId: row.entryId, parentId: row.parentId,
         role: row.role, entryType: row.entryType, timestamp: row.timestamp, sourceKinds: body.sourceKinds,
@@ -439,6 +452,7 @@ export class TranscriptIndex {
       state.truncated ||= snippet.truncated;
     }
     state.truncated ||= state.matches.length < selected.length;
+    if (aroundEntryId) state.matches.sort((a, b) => a.byteOffset - b.byteOffset);
     return state;
   }
 

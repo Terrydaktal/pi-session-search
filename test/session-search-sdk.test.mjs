@@ -120,6 +120,11 @@ test("installed Pi searches compacted original JSONL, expands entries, and valid
     const tool = session.agent.state.tools.find((candidate) => candidate.name === "pi_session_search");
     assert.ok(tool, "the SDK registers and wraps the production extension tool");
     assert.deepEqual(validateToolArguments(tool, { name: tool.name, arguments: { query: "amber", limit: 1 } }), { query: "amber", limit: 1 });
+    const page = { around_entry_id: factId, entry_offset: fact.indexOf("amber"), max_chars: 256 };
+    const offsetResult = await tool.execute("offset-page",
+      validateToolArguments(tool, { name: tool.name, arguments: page }));
+    assert.match(textOf(offsetResult), /amber-pegasus-731/);
+    if (page.entry_offset > 0) assert.ok(!textOf(offsetResult).includes(fact.slice(0, page.entry_offset)));
     assert.throws(() => validateToolArguments(tool, { name: tool.name, arguments: { query: "amber", limit: 11 } }), /Validation failed/);
     assert.throws(() => validateToolArguments(tool, { name: tool.name, arguments: { query: "amber", unexpected: true } }), /Validation failed/);
     await session.prompt("Recover the omitted bridge key, inspect its adjacent note, then finish.");

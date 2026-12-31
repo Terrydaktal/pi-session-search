@@ -49,6 +49,9 @@ test("real worker recovers compacted originals, expands their branch and survive
   assert.ok(expanded.matches.some((match) => match.entryId === "old"));
   assert.ok(expanded.matches.some((match) => match.entryId === "answer"));
   assert.ok(expanded.matches.some((match) => match.entryId === "compact"), "expansion retains following context, not only previous matches");
+  const anchor = await f.client.search({ around_entry_id: "answer", window: 2, limit: 1 },
+    { sessionFile: f.sessionFile, leafId: "current" });
+  assert.deepEqual(anchor.matches.map(match => match.entryId), ["answer"]);
   await appendFile(f.sessionFile, JSON.stringify(entry("new", "current", "Fresh appended outcome Z=981.")) + "\n");
   const next = await f.client.search({ query: "Z=981", mode: "literal" }, { sessionFile: f.sessionFile, leafId: "new" });
   assert.equal(next.matches[0].entryId, "new");
