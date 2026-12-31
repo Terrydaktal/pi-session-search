@@ -106,13 +106,16 @@ export function createSearchClient({ sourceRoot, databasePath = indexPath(source
 
 export function renderSearchResult(result) {
   const lines = [HEADER, "Original JSONL is authoritative; these records may contain superseded decisions or excluded context.", ""];
+  for (const warning of result.refresh?.warnings ?? []) lines.push(`Index coverage: ${warning}`);
   for (const match of result.matches ?? []) {
     lines.push(`Session: ${basename(match.sessionFile)} · entry ${match.entryId} · ${match.role}`,
       `Source: ${match.sessionFile}`, `Parent: ${match.parentId ?? "none"} · time: ${match.timestamp ?? "unknown"}`,
       `Branch: ${match.alternateBranch ? "alternate" : "selected"} · parts: ${(match.sourceKinds ?? []).join(", ") || "text"}`,
       match.text, match.truncated ? "[Excerpt truncated; expand around this entry for more context.]" : "", "");
   }
-  if (!result.matches?.length) lines.push("No matching historical messages in the selected scope.");
+  if (!result.matches?.length) lines.push(result.refresh?.skippedFiles
+    ? "No matching historical messages in the indexed portion of the selected scope."
+    : "No matching historical messages in the selected scope.");
   if (result.truncated) lines.push("[Result budget reached; narrow the query or expand a specific entry.]");
   if (result.stale) lines.push(`[${result.stale} changed source record(s) were withheld; retry after the writer settles.]`);
   for (const warning of result.warnings ?? []) lines.push(`Index notice: ${warning}`);

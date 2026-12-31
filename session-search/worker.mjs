@@ -21,7 +21,8 @@ parentPort.on("message", ({ id, params, sessionFile, leafId }) => {
       .map((entry) => join(sourceRoot, entry.name)) : [selected];
     parentPort.postMessage({ id, event: "progress", phase: "index", files: files.length });
     const started = performance.now();
-    const refresh = index.sync(files);
+    const refreshOptions = { skipInvalid: project };
+    let refresh = index.sync(files, refreshOptions);
     const refreshed = performance.now();
     parentPort.postMessage({ id, event: "progress", phase: "search" });
     const query = {
@@ -36,7 +37,12 @@ parentPort.on("message", ({ id, params, sessionFile, leafId }) => {
     let result = index.search(query);
     // A writer may replace a source between refresh and hydration. Refresh once
     // rather than return a stale excerpt; further changes remain explicit.
-    if (result.stale > 0) { index.sync(files); result = index.search(query); }
+    if (result.stale > 0) {
+      const retry = index.sync(files, refreshOptions);
+      refresh = { ...retry, files: refresh.files + retry.files, indexedEntries: refresh.indexedEntries + retry.indexedEntries,
+        parsedEntries: refresh.parsedEntries + retry.parsedEntries, removedFiles: refresh.removedFiles + retry.removedFiles };
+      result = index.search(query);
+    }
     parentPort.postMessage({ id, result: { ...result, refresh,
       timings: { refreshMs: refreshed - started, searchMs: performance.now() - refreshed } } });
   } catch (error) {

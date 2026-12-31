@@ -88,6 +88,29 @@ test("worker deadlines terminate bounded work without changing transcripts", asy
   assert.deepEqual(await readFile(f.sessionFile), before);
 });
 
+test("project search reports corrupt sources without discarding healthy matches", async (t) => {
+  const f = await fixture(t);
+  const bad = join(f.sourceRoot, "broken.jsonl");
+  const original = [{ type: "session", id: "was-good", version: 3 }, entry("obsolete", null, "Earlier accepted fact.")]
+    .map(JSON.stringify).join("\n") + "\n";
+  await writeFile(bad, original);
+  const options = { sessionFile: f.sessionFile };
+  const params = { query: "Earlier accepted fact", scope: "project" };
+  assert.ok((await f.client.search(params, options)).matches.some(match => match.entryId === "obsolete"));
+  await appendFile(bad, '{"malformed": TRANSCRIPT_CONTENT_MUST_STAY_PRIVATE}\n');
+  const result = await f.client.search(params, options);
+  assert.equal(result.refresh.skippedFiles, 1);
+  assert.ok(result.matches.some(match => match.entryId === "old"));
+  assert.ok(result.matches.every(match => match.sessionFile !== bad));
+  assert.match(renderSearchResult(result), /Index coverage: Skipped "broken\.jsonl"/);
+  assert.doesNotMatch(renderSearchResult(result), /TRANSCRIPT_CONTENT_MUST_STAY_PRIVATE/);
+  await assert.rejects(f.client.search({ query: "fact", session_file: "broken.jsonl" }, options), /invalid JSONL record at byte/);
+  await writeFile(bad, original);
+  const recovered = await f.client.search(params, options);
+  assert.equal(recovered.refresh.skippedFiles, 0);
+  assert.ok(recovered.matches.some(match => match.entryId === "obsolete"));
+});
+
 test("a failing progress consumer rejects the tool without crashing Pi and a later query works", async (t) => {
   const f = await fixture(t);
   await assert.rejects(f.client.search({ query: "fact" }, { sessionFile: f.sessionFile,

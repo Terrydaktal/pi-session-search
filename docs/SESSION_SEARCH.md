@@ -77,10 +77,12 @@ conversation history. Do not delete the original transcript to clear an index.
 
 The index authenticates retrieved source records with their byte offsets and
 hashes. It handles appended records, rewritten or replaced files, truncation and
-deleted sources. A partial final JSONL line waits until complete. A source that
-changes during retrieval is refreshed once; remaining stale records are withheld
-with an explicit notice. Malformed completed records fail indexing without
-silently publishing an incomplete replacement index.
+deleted sources. A partial final JSONL line waits until complete. Cold reads use
+64 KiB chunks and accept records up to 32 MiB. A source that changes during
+retrieval is refreshed once. Remaining stale records receive an explicit notice.
+Project searches report unreadable and malformed sessions as coverage gaps and
+retain results from healthy sessions. An explicit search of a malformed session
+returns its indexing error.
 
 The worker serializes its own SQLite operations; SQLite transactions protect
 concurrent Pi processes using the same derived database. Cancellation or the

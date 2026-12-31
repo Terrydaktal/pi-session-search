@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { constants, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const APPLICATION_ID = 0x51545349;
 const MAX_CHARS = 16000;
+const READ_CHUNK_BYTES = 64 * 1024;
+const MAX_RECORD_BYTES = 32 * 1024 * 1024;
 const ROLES = new Set(["user", "assistant", "toolResult", "bashExecution", "custom", "summary"]);
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const own = (stat) => Number(stat.uid) === process.getuid();
@@ -31,7 +33,7 @@ function sameFile(left, right) {
 }
 
 function hashRange(fd, length) {
-  const hash = createHash("sha256"), buffer = Buffer.allocUnsafe(65536);
+  const hash = createHash("sha256"), buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
   for (let offset = 0; offset < length;) {
     const read = readSync(fd, buffer, 0, Math.min(buffer.length, length - offset), offset);
     if (!read) throw new Error("source changed during indexing");
@@ -48,6 +50,33 @@ function readRange(fd, offset, length) {
     read += count;
   }
   return bytes;
+}
+
+function* terminatedRecords(fd, start, size) {
+  let pieces = [], byteLength = 0, lineOffset = start;
+  for (let position = start; position < size;) {
+    const bytes = readRange(fd, position, Math.min(READ_CHUNK_BYTES, size - position));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const boundary = bytes.indexOf(10, offset);
+      const end = boundary < 0 ? bytes.length : boundary;
+      const piece = bytes.subarray(offset, end);
+      byteLength += piece.length;
+      if (byteLength > MAX_RECORD_BYTES) throw new Error(`JSONL record exceeds 32 MiB at byte ${lineOffset}`);
+      if (boundary < 0) {
+        pieces.push(piece);
+        break;
+      }
+      const line = pieces.length ? Buffer.concat([...pieces, piece], byteLength) : piece;
+      yield { line, byteOffset: lineOffset };
+      lineOffset = position + boundary + 1;
+      pieces = [];
+      byteLength = 0;
+      offset = boundary + 1;
+    }
+    position += bytes.length;
+  }
+  // The last missing newline indicates an unfinished write. Resume at its original offset.
 }
 
 function searchable(entry) {
@@ -188,86 +217,123 @@ export class TranscriptIndex {
   }
 
   _remove(fileId) {
-    this.db.prepare("DELETE FROM postings WHERE rowid IN (SELECT id FROM entries WHERE fileId=?)").run(fileId);
-    this.db.prepare("DELETE FROM entries WHERE fileId=?").run(fileId);
-    this.db.prepare("DELETE FROM files WHERE id=?").run(fileId);
+    for (const sql of [
+      "DELETE FROM postings WHERE rowid IN (SELECT id FROM entries WHERE fileId=?)",
+      "DELETE FROM entries WHERE fileId=?",
+      "DELETE FROM files WHERE id=?",
+    ]) {
+      const statement = this.db.prepare(sql);
+      // FTS writes may leave an internal 64-bit last_insert_rowid on the
+      // connection. This mutation does not use the reported row ID.
+      statement.setReadBigInts(true);
+      statement.run(fileId);
+    }
   }
 
-  sync(files) {
+  _syncFile(filePath) {
+    const source = this._path(filePath, true);
+    if (!source.stat) return { files: 0, indexedEntries: 0, parsedEntries: 0 };
+    const { path } = source;
+    const previous = this.db.prepare("SELECT * FROM files WHERE path=?").get(path) ??
+      this.db.prepare("SELECT * FROM files WHERE dev=? AND ino=?").get(source.stat.dev, source.stat.ino);
+    if (previous && previous.path !== path) this.db.prepare("UPDATE files SET path=? WHERE id=?").run(path, previous.id);
+    if (previous && sameFile(previous, source.stat)) return { files: 0, indexedEntries: 0, parsedEntries: 0 };
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const stat = snapshot(fstatSync(fd, { bigint: true }));
+      if (!sameFile(stat, source.stat)) throw new Error("source changed before indexing");
+      const append = previous && previous.dev === stat.dev && previous.ino === stat.ino && stat.size >= previous.size &&
+        hashRange(fd, previous.size) === previous.sha256;
+      if (previous && !append) this._remove(previous.id);
+      let file = append ? previous : undefined;
+      if (!file) {
+        const inserted = this.db.prepare("INSERT INTO files(path,dev,ino,size,mtime,ctime,parsedBytes,sha256) VALUES(?,?,?,?,?,?,0,?)")
+          .run(path, stat.dev, stat.ino, stat.size, stat.mtime, stat.ctime, digest(Buffer.alloc(0)));
+        file = { id: Number(inserted.lastInsertRowid), parsedBytes: 0, sessionId: null, leafId: null };
+      }
+      let parsedBytes = file.parsedBytes, sessionId = file.sessionId, leafId = file.leafId;
+      let parsedEntries = 0, indexedEntries = 0;
+      const insertEntry = this.db.prepare("INSERT INTO entries(fileId,entryId,parentId,role,entryType,timestamp,byteOffset,byteLength,sha256,searchable) VALUES(?,?,?,?,?,?,?,?,?,?)");
+      const insertPosting = this.db.prepare("INSERT INTO postings(rowid,body) VALUES(?,?)");
+      for (const { line, byteOffset } of terminatedRecords(fd, file.parsedBytes, stat.size)) {
+        parsedBytes = byteOffset + line.length + 1;
+        const text = line.toString("utf8");
+        if (!text.trim()) continue;
+        let entry;
+        try { entry = JSON.parse(text); }
+        catch { throw new Error(`invalid JSONL record at byte ${byteOffset} in ${path}`); }
+        if (!entry || typeof entry !== "object") throw new Error(`invalid session record at byte ${byteOffset} in ${path}`);
+        if (entry.type === "session") {
+          if (byteOffset !== 0 || typeof entry.id !== "string" || !entry.id) throw new Error("invalid session header");
+          sessionId = entry.id; continue;
+        }
+        if (!sessionId || typeof entry.id !== "string" || !entry.id || typeof entry.type !== "string" ||
+            (entry.parentId != null && typeof entry.parentId !== "string") || entry.parentId === entry.id) {
+          throw new Error(`invalid session graph record at byte ${byteOffset} in ${path}`);
+        }
+        const body = searchable(entry);
+        const inserted = insertEntry.run(file.id, entry.id, entry.parentId ?? null, body.role ?? null, entry.type,
+            typeof entry.timestamp === "string" ? entry.timestamp : null, byteOffset, line.length, digest(line), body.role && body.text.trim() ? 1 : 0);
+        if (body.role && body.text.trim()) {
+          insertPosting.run(Number(inserted.lastInsertRowid), body.text);
+          indexedEntries++;
+        }
+        parsedEntries++; leafId = entry.id;
+      }
+      const sha256 = hashRange(fd, stat.size);
+      if (!sameFile(stat, snapshot(fstatSync(fd, { bigint: true }))) || !sameFile(stat, this._path(path).stat)) {
+        throw new Error("source changed during indexing; retry sync");
+      }
+      this.db.prepare("UPDATE files SET sessionId=?,dev=?,ino=?,size=?,mtime=?,ctime=?,parsedBytes=?,sha256=?,leafId=? WHERE id=?")
+        .run(sessionId, stat.dev, stat.ino, stat.size, stat.mtime, stat.ctime, parsedBytes, sha256, leafId, file.id);
+      return { files: 1, indexedEntries, parsedEntries };
+    } finally { closeSync(fd); }
+  }
+
+  sync(files, { skipInvalid = false } = {}) {
     this._open();
     if (!Array.isArray(files)) throw new Error("sync files must be an array");
-    const selected = [...new Set(files.map((file) => this._path(file, true).path))];
-    const report = { files: 0, indexedEntries: 0, parsedEntries: 0, removedFiles: 0, warnings: [] };
+    const selected = [...new Set(files)];
+    const report = { files: 0, indexedEntries: 0, parsedEntries: 0, removedFiles: 0, skippedFiles: 0, warnings: [] };
     this.db.exec("BEGIN IMMEDIATE");
     try {
       // A scoped sync preserves other sessions, but never retains missing/unsafe sources.
-      for (const file of this.db.prepare("SELECT * FROM files").all()) {
+      for (const file of this.db.prepare("SELECT * FROM files").iterate()) {
         try { if (this._path(file.path, true).stat) continue; }
         catch { /* Unsafe sources are removed from the derived index. */ }
-        this._remove(file.id); report.removedFiles++;
+        this._remove(file.id);
+        report.removedFiles++;
       }
       for (const path of selected) {
-        const source = this._path(path, true);
-        if (!source.stat) continue;
-        const previous = this.db.prepare("SELECT * FROM files WHERE path=?").get(path) ??
-          this.db.prepare("SELECT * FROM files WHERE dev=? AND ino=?").get(source.stat.dev, source.stat.ino);
-        if (previous && previous.path !== path) this.db.prepare("UPDATE files SET path=? WHERE id=?").run(path, previous.id);
-        if (previous && sameFile(previous, source.stat)) continue;
-        const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+        if (skipInvalid) this.db.exec("SAVEPOINT source_file");
         try {
-          const stat = snapshot(fstatSync(fd, { bigint: true }));
-          if (!sameFile(stat, source.stat)) throw new Error("source changed before indexing");
-          const append = previous && previous.dev === stat.dev && previous.ino === stat.ino && stat.size >= previous.size &&
-            hashRange(fd, previous.size) === previous.sha256;
-          if (previous && !append) this._remove(previous.id);
-          let file = append ? previous : undefined;
-          if (!file) {
-            const inserted = this.db.prepare("INSERT INTO files(path,dev,ino,size,mtime,ctime,parsedBytes,sha256) VALUES(?,?,?,?,?,?,0,?)")
-              .run(path, stat.dev, stat.ino, stat.size, stat.mtime, stat.ctime, digest(Buffer.alloc(0)));
-            file = { id: Number(inserted.lastInsertRowid), parsedBytes: 0, sessionId: null, leafId: null };
+          const update = this._syncFile(path);
+          report.files += update.files;
+          report.indexedEntries += update.indexedEntries;
+          report.parsedEntries += update.parsedEntries;
+          if (skipInvalid) this.db.exec("RELEASE source_file");
+        } catch (error) {
+          const sqliteFailure = error.code === "ERR_SQLITE_ERROR" && (error.errcode & 0xff) !== 19;
+          if (!skipInvalid || sqliteFailure) throw error;
+          this.db.exec("ROLLBACK TO source_file; RELEASE source_file");
+          const previous = this.db.prepare("SELECT id FROM files WHERE path=?").get(resolve(path));
+          if (previous) {
+            this._remove(previous.id);
+            report.removedFiles++;
           }
-          const bytes = readRange(fd, file.parsedBytes, stat.size - file.parsedBytes);
-          let offset = 0, sessionId = file.sessionId, leafId = file.leafId;
-          while (true) {
-            const end = bytes.indexOf(10, offset);
-            if (end < 0) break; // A partial trailing JSONL record is deferred.
-            const line = bytes.subarray(offset, end);
-            const byteOffset = file.parsedBytes + offset;
-            offset = end + 1;
-            if (!line.toString("utf8").trim()) continue;
-            let entry;
-            try { entry = JSON.parse(line.toString("utf8")); }
-            catch { throw new Error(`invalid JSONL record at byte ${byteOffset} in ${path}`); }
-            if (!entry || typeof entry !== "object") throw new Error(`invalid session record at byte ${byteOffset} in ${path}`);
-            if (entry.type === "session") {
-              if (byteOffset !== 0 || typeof entry.id !== "string" || !entry.id) throw new Error("invalid session header");
-              sessionId = entry.id; continue;
-            }
-            if (!sessionId || typeof entry.id !== "string" || !entry.id || typeof entry.type !== "string" ||
-                (entry.parentId != null && typeof entry.parentId !== "string") || entry.parentId === entry.id) {
-              throw new Error(`invalid session graph record at byte ${byteOffset} in ${path}`);
-            }
-            const body = searchable(entry);
-            const inserted = this.db.prepare("INSERT INTO entries(fileId,entryId,parentId,role,entryType,timestamp,byteOffset,byteLength,sha256,searchable) VALUES(?,?,?,?,?,?,?,?,?,?)")
-              .run(file.id, entry.id, entry.parentId ?? null, body.role ?? null, entry.type,
-                typeof entry.timestamp === "string" ? entry.timestamp : null, byteOffset, line.length, digest(line), body.role && body.text.trim() ? 1 : 0);
-            if (body.role && body.text.trim()) {
-              this.db.prepare("INSERT INTO postings(rowid,body) VALUES(?,?)").run(Number(inserted.lastInsertRowid), body.text);
-              report.indexedEntries++;
-            }
-            report.parsedEntries++; leafId = entry.id;
-          }
-          const sha256 = hashRange(fd, stat.size);
-          if (!sameFile(stat, snapshot(fstatSync(fd, { bigint: true }))) || !sameFile(stat, this._path(path).stat)) {
-            throw new Error("source changed during indexing; retry sync");
-          }
-          this.db.prepare("UPDATE files SET sessionId=?,dev=?,ino=?,size=?,mtime=?,ctime=?,parsedBytes=?,sha256=?,leafId=? WHERE id=?")
-            .run(sessionId, stat.dev, stat.ino, stat.size, stat.mtime, stat.ctime, file.parsedBytes + offset, sha256, leafId, file.id);
-          report.files++;
-        } finally { closeSync(fd); }
+          report.skippedFiles++;
+          if (report.warnings.length < 10) report.warnings.push(`Skipped ${JSON.stringify(basename(path))} (${error.message}).`);
+        }
       }
-      this.db.exec("COMMIT"); return report;
-    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+      if (report.skippedFiles > report.warnings.length) {
+        report.warnings.push(`Skipped ${report.skippedFiles - report.warnings.length} other sessions.`);
+      }
+      this.db.exec("COMMIT");
+      return report;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   _hydrate(row, state) {

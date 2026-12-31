@@ -20,6 +20,8 @@ test("installed Pi searches compacted original JSONL, expands entries, and valid
   const { DefaultResourceLoader } = await mod("pi-coding-agent/dist/core/resource-loader.js");
   const { AssistantMessageEventStream } = await mod("pi-ai/dist/utils/event-stream.js");
   const { validateToolArguments } = await mod("pi-ai/dist/utils/validation.js");
+  const transcript = "pi-ai/dist/utils/transcript.js";
+  const getCurrentTools = existsSync(join(piRoot, transcript)) ? (await mod(transcript)).getCurrentTools : undefined;
   const directory = await mkdtemp(join(tmpdir(), "session-search-sdk-"));
   // Mirror the guest's inherited mask before its launcher makes new files
   // private. Existing transcripts can retain this mode inside a private root.
@@ -70,8 +72,9 @@ test("installed Pi searches compacted original JSONL, expands entries, and valid
     streamSimple: (_model, context) => {
       const turn = requests++;
       assert.ok(turn < 4, "the synthetic retrieval must terminate");
-      assert.ok(context.tools.some((tool) => tool.name === "pi_session_search"), "search is exposed to the actual model request");
-      assert.ok(!context.tools.some((tool) => tool.name === "session_search"), "the original alias stays unadvertised");
+      const tools = context.tools ?? getCurrentTools?.(context.messages);
+      assert.ok(tools?.some((tool) => tool.name === "pi_session_search"), "search is exposed to the actual model request");
+      assert.ok(!tools.some((tool) => tool.name === "session_search"), "the original alias stays unadvertised");
       let params;
       if (turn === 0) {
         assert.ok(!JSON.stringify(context.messages).includes("amber-pegasus-731"), "the original fact is not silently injected before retrieval");
