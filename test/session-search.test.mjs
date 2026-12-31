@@ -114,6 +114,16 @@ test("project search reports corrupt sources without discarding healthy matches"
   assert.ok(recovered.matches.some(match => match.entryId === "obsolete"));
 });
 
+test("search uses a saved branch selection and distinguishes an explicit root cursor", async (t) => {
+  const f = await fixture(t);
+  const select = parentId => JSON.stringify({ type: "custom", customType: "pi-session-leaf-v1", id: "selection", parentId }) + "\n";
+  await appendFile(f.sessionFile, select("old"));
+  const query = { query: "fact" }, options = { sessionFile: f.sessionFile };
+  assert.deepEqual((await f.client.search(query, options)).matches.map(match => match.entryId), ["old"]);
+  assert.deepEqual((await f.client.search(query, { ...options, leafId: null })).matches, []);
+  assert.deepEqual((await f.client.search(query, options)).matches.map(match => match.entryId), ["old"]);
+});
+
 test("a failing progress consumer rejects the tool without crashing Pi and a later query works", async (t) => {
   const f = await fixture(t);
   await assert.rejects(f.client.search({ query: "fact" }, { sessionFile: f.sessionFile,

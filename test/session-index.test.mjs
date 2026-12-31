@@ -95,6 +95,23 @@ test("expands a late search hit and pages the same entry without splitting Unico
   assert.equal(read(3).text.startsWith("😀"), true);
 });
 
+test("cached scope follows roles and refreshed selected leaves", (t) => {
+  const f = fixture(t, [
+    message("root", null, "user", "shared phrase"),
+    message("one", "root", "assistant", "shared phrase"),
+    message("two", "root", "assistant", "shared phrase"),
+  ]);
+  f.index.sync([f.file]);
+  const ids = (options) => f.search("phrase", options).matches.map(({ entryId }) => entryId).sort();
+  assert.deepEqual(ids({ leafId: "one" }), ["one", "root"]);
+  assert.deepEqual(ids({ leafId: "one" }), ["one", "root"]);
+  assert.deepEqual(ids({ leafId: "one", roles: ["user"] }), ["root"]);
+  assert.deepEqual(ids({ leafId: "two", roles: ["assistant"] }), ["two"]);
+  f.append(message("three", "two", "assistant", "shared phrase"));
+  f.index.sync([f.file]);
+  assert.deepEqual(ids({}), ["root", "three", "two"]);
+});
+
 test("incremental appends defer partial JSONL lines and do not reparse unchanged files", (t) => {
   const f = fixture(t, [message("a", null, "user", "firstword")]);
   f.index.sync([f.file]);

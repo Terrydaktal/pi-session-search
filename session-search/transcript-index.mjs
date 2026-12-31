@@ -7,6 +7,7 @@ const APPLICATION_ID = 0x51545349;
 const MAX_CHARS = 16000;
 const READ_CHUNK_BYTES = 64 * 1024;
 const MAX_RECORD_BYTES = 32 * 1024 * 1024;
+const LEAF_SELECTION = "pi-session-leaf-v1";
 const ROLES = new Set(["user", "assistant", "toolResult", "bashExecution", "custom", "summary"]);
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const own = (stat) => Number(stat.uid) === process.getuid();
@@ -255,6 +256,7 @@ export class TranscriptIndex {
       }
       let parsedBytes = file.parsedBytes, sessionId = file.sessionId, leafId = file.leafId;
       let parsedEntries = 0, indexedEntries = 0;
+      const getEntry = this.db.prepare("SELECT 1 FROM entries WHERE fileId=? AND entryId=?");
       const insertEntry = this.db.prepare("INSERT INTO entries(fileId,entryId,parentId,role,entryType,timestamp,byteOffset,byteLength,sha256,searchable) VALUES(?,?,?,?,?,?,?,?,?,?)");
       const insertPosting = this.db.prepare("INSERT INTO postings(rowid,body) VALUES(?,?)");
       for (const { line, byteOffset } of terminatedRecords(fd, file.parsedBytes, stat.size)) {
@@ -272,6 +274,11 @@ export class TranscriptIndex {
         if (!sessionId || typeof entry.id !== "string" || !entry.id || typeof entry.type !== "string" ||
             (entry.parentId != null && typeof entry.parentId !== "string") || entry.parentId === entry.id) {
           throw new Error(`invalid session graph record at byte ${byteOffset} in ${path}`);
+        }
+        if (entry.type === "custom" && entry.customType === LEAF_SELECTION) {
+          if (entry.parentId == null || getEntry.get(file.id, entry.parentId)) leafId = entry.parentId ?? null;
+          parsedEntries++;
+          continue;
         }
         const body = searchable(entry);
         const inserted = insertEntry.run(file.id, entry.id, entry.parentId ?? null, body.role ?? null, entry.type,
@@ -333,6 +340,7 @@ export class TranscriptIndex {
       this.db.exec("COMMIT");
       return report;
     } catch (error) {
+      this.scopeKey = undefined;
       this.db.exec("ROLLBACK");
       throw error;
     }
@@ -364,7 +372,7 @@ export class TranscriptIndex {
     try {
       const result = this._search(options);
       this.db.exec("COMMIT"); return result;
-    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+    } catch (error) { this.scopeKey = undefined; this.db.exec("ROLLBACK"); throw error; }
   }
 
   _search({ query, mode = "words", limit = 3, sessionFile, leafId, includeBranches = false, roles,
@@ -374,7 +382,7 @@ export class TranscriptIndex {
         !Number.isInteger(maxChars) || maxChars < 1 || maxChars > MAX_CHARS ||
         !Number.isInteger(window) || window < 0 || window > 3 || typeof includeBranches !== "boolean") throw new Error("invalid search options");
     if (roles !== undefined && (!Array.isArray(roles) || !roles.length || roles.some((role) => !ROLES.has(role)))) throw new Error("invalid search roles");
-    if (leafId !== undefined && (typeof leafId !== "string" || !leafId || !sessionFile)) throw new Error("leafId requires a sessionFile");
+    if (leafId !== undefined && ((leafId !== null && (typeof leafId !== "string" || !leafId)) || !sessionFile)) throw new Error("leafId requires a sessionFile");
     if (aroundEntryId !== undefined && (typeof aroundEntryId !== "string" || !aroundEntryId || !sessionFile)) throw new Error("aroundEntryId requires a sessionFile");
     if (!aroundEntryId && (typeof query !== "string" || !query.trim() || query.length > 2048)) throw new Error("query must contain 1–2048 characters");
     if (aroundEntryId && query !== undefined) throw new Error("use query or aroundEntryId, not both");
@@ -385,16 +393,23 @@ export class TranscriptIndex {
     let scopeFiles = source ? this.db.prepare("SELECT * FROM files WHERE path=?").all(source.path) : this.db.prepare("SELECT * FROM files ORDER BY path").all();
     if (source?.stat && !scopeFiles.length) scopeFiles = this.db.prepare("SELECT * FROM files WHERE dev=? AND ino=?").all(source.stat.dev, source.stat.ino);
     const state = { matches: [], truncated: false, stale: 0, warnings: [] };
-    this.db.exec("DELETE FROM scope");
+    const scopeKey = JSON.stringify([scopeFiles.map(({ id, dev, ino, size, mtime, ctime, parsedBytes, sha256, leafId: storedLeaf }) =>
+      [id, dev, ino, size, mtime, ctime, parsedBytes, sha256, storedLeaf]), leafId === undefined ? [] : [leafId], includeBranches, roles]);
+    const rebuild = scopeKey !== this.scopeKey;
+    if (!rebuild) state.warnings.push(...this.scopeWarnings);
+    if (rebuild) this.db.exec("DELETE FROM scope");
+    const insert = rebuild ? this.db.prepare("INSERT INTO scope VALUES(?,?)") : undefined;
     const around = [];
-    for (const file of scopeFiles) {
+    for (const file of rebuild || aroundEntryId ? scopeFiles : []) {
       const entries = this.db.prepare("SELECT id,entryId,parentId,role,searchable,byteOffset FROM entries WHERE fileId=? ORDER BY byteOffset").all(file.id);
       const byId = new Map(entries.map((entry) => [entry.entryId, entry]));
       const branch = new Set();
-      if (leafId && !byId.has(leafId) && !state.warnings.length) state.warnings.push("Requested leaf is not indexed; sync the session and retry.");
-      for (let current = byId.get(leafId ?? file.leafId); current && !branch.has(current.entryId); current = byId.get(current.parentId)) branch.add(current.entryId);
-      for (const entry of entries) if (entry.searchable && (includeBranches || branch.has(entry.entryId)) && (!roles || roles.includes(entry.role))) {
-        this.db.prepare("INSERT INTO scope VALUES(?,?)").run(entry.id, branch.has(entry.entryId) ? 0 : 1);
+      if (rebuild && leafId && !byId.has(leafId) && !state.warnings.length) state.warnings.push("Requested leaf is not indexed; sync the session and retry.");
+      for (let current = byId.get(leafId === undefined ? file.leafId : leafId); current && !branch.has(current.entryId); current = byId.get(current.parentId)) branch.add(current.entryId);
+      if (insert) for (const entry of entries) {
+        if (entry.searchable && (includeBranches || branch.has(entry.entryId)) && (!roles || roles.includes(entry.role))) {
+          insert.run(entry.id, branch.has(entry.entryId) ? 0 : 1);
+        }
       }
       if (aroundEntryId) {
         const target = byId.get(aroundEntryId);
@@ -412,6 +427,10 @@ export class TranscriptIndex {
           if (after[offset]) around.push(after[offset]);
         }
       }
+    }
+    if (rebuild) {
+      this.scopeKey = scopeKey;
+      this.scopeWarnings = [...state.warnings];
     }
     const columns = "e.*,f.path AS sessionFile,f.sessionId,f.dev,f.ino,f.size,f.mtime,f.ctime,s.alternate AS alternateBranch";
     let candidates;
