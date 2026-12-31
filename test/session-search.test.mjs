@@ -72,18 +72,20 @@ test("project scope is explicit and cannot retrieve files outside the session di
   await assert.rejects(f.client.search({ query: "x", session_file: "../outside.jsonl" }, { sessionFile: f.sessionFile }), /directory|outside/);
 });
 
-test("cancelling a search stops its worker and a later request starts cleanly", async (t) => {
+test("cancelling a search leaves another queued search and the worker available", async (t) => {
   const f = await fixture(t), cancel = new AbortController();
   cancel.abort(new Error("synthetic cancel"));
   await assert.rejects(f.client.search({ query: "fact" }, { sessionFile: f.sessionFile, signal: cancel.signal }), /synthetic cancel/);
   const active = new AbortController();
-  await assert.rejects(f.client.search({ query: "fact" }, { sessionFile: f.sessionFile, signal: active.signal,
-    progress: () => active.abort(new Error("active cancel")) }), /active cancel/);
-  const result = await f.client.search({ query: "fact" }, { sessionFile: f.sessionFile, leafId: "current" });
-  assert.ok(result.matches.length);
+  const cancelled = f.client.search({ query: "fact" }, { sessionFile: f.sessionFile, signal: active.signal,
+    progress: () => active.abort(new Error("active cancel")) });
+  const independent = f.client.search({ query: "synthetic short checkpoint" }, { sessionFile: f.sessionFile });
+  await assert.rejects(cancelled, /active cancel/);
+  assert.equal((await independent).matches[0].entryId, "compact");
+  assert.ok((await f.client.search({ query: "fact" }, { sessionFile: f.sessionFile })).matches.length);
 });
 
-test("worker deadlines terminate bounded work without changing transcripts", async (t) => {
+test("worker deadlines reject the request without changing transcripts", async (t) => {
   const f = await fixture(t), before = await readFile(f.sessionFile);
   const client = createSearchClient({ sourceRoot: f.sourceRoot, databasePath: join(f.root, "timeout", "index.sqlite"), timeoutMs: 1 });
   t.after(() => client.close());

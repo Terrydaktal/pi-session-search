@@ -5,8 +5,12 @@ import { TranscriptIndex } from "./transcript-index.mjs";
 
 // All SQLite work and JSONL parsing stay outside Pi's UI/agent event loop.
 let index;
-parentPort.on("message", ({ id, params, sessionFile, leafId }) => {
+parentPort.on("message", ({ id, params, sessionFile, leafId, cancelled }) => {
+  const checkCancelled = () => {
+    if (Atomics.load(cancelled, 0)) throw new Error("Transcript search cancelled");
+  };
   try {
+    checkCancelled();
     const sourceRoot = resolve(workerData.sourceRoot);
     const current = resolve(sessionFile);
     if (dirname(current) !== sourceRoot) throw new Error("session is outside the transcript search directory");
@@ -21,7 +25,7 @@ parentPort.on("message", ({ id, params, sessionFile, leafId }) => {
       .map((entry) => join(sourceRoot, entry.name)) : [selected];
     parentPort.postMessage({ id, event: "progress", phase: "index", files: files.length });
     const started = performance.now();
-    const refreshOptions = { skipInvalid: project };
+    const refreshOptions = { skipInvalid: project, checkCancelled };
     let refresh = index.sync(files, refreshOptions);
     const refreshed = performance.now();
     parentPort.postMessage({ id, event: "progress", phase: "search" });
@@ -37,15 +41,16 @@ parentPort.on("message", ({ id, params, sessionFile, leafId }) => {
       maxChars: Math.min(params.max_chars ?? 6000, params.around_entry_id ? 6000 : 16000),
       aroundEntryId: params.around_entry_id, entryOffset: params.entry_offset, window,
     };
-    let result = index.search(query);
+    let result = index.search(query, checkCancelled);
     // A writer may replace a source between refresh and hydration. Refresh once
     // rather than return a stale excerpt; further changes remain explicit.
     if (result.stale > 0) {
       const retry = index.sync(files, refreshOptions);
       refresh = { ...retry, files: refresh.files + retry.files, indexedEntries: refresh.indexedEntries + retry.indexedEntries,
         parsedEntries: refresh.parsedEntries + retry.parsedEntries, removedFiles: refresh.removedFiles + retry.removedFiles };
-      result = index.search(query);
+      result = index.search(query, checkCancelled);
     }
+    checkCancelled();
     parentPort.postMessage({ id, result: { ...result, refresh, anchorEntryId: params.around_entry_id,
       timings: { refreshMs: refreshed - started, searchMs: performance.now() - refreshed } } });
   } catch (error) {

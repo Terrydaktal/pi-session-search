@@ -8,6 +8,7 @@ const MAX_CHARS = 16000;
 const READ_CHUNK_BYTES = 64 * 1024;
 const MAX_RECORD_BYTES = 32 * 1024 * 1024;
 const LEAF_SELECTION = "pi-session-leaf-v1";
+const uninterrupted = () => {};
 const ROLES = new Set(["user", "assistant", "toolResult", "bashExecution", "custom", "summary"]);
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const own = (stat) => Number(stat.uid) === process.getuid();
@@ -33,9 +34,10 @@ function sameFile(left, right) {
   return ["dev", "ino", "size", "mtime", "ctime"].every((key) => left[key] === right[key]);
 }
 
-function hashRange(fd, length) {
+function hashRange(fd, length, checkCancelled) {
   const hash = createHash("sha256"), buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
   for (let offset = 0; offset < length;) {
+    checkCancelled();
     const read = readSync(fd, buffer, 0, Math.min(buffer.length, length - offset), offset);
     if (!read) throw new Error("source changed during indexing");
     hash.update(buffer.subarray(0, read)); offset += read;
@@ -53,9 +55,10 @@ function readRange(fd, offset, length) {
   return bytes;
 }
 
-function* terminatedRecords(fd, start, size) {
+function* terminatedRecords(fd, start, size, checkCancelled) {
   let pieces = [], byteLength = 0, lineOffset = start;
   for (let position = start; position < size;) {
+    checkCancelled();
     const bytes = readRange(fd, position, Math.min(READ_CHUNK_BYTES, size - position));
     let offset = 0;
     while (offset < bytes.length) {
@@ -233,7 +236,7 @@ export class TranscriptIndex {
     }
   }
 
-  _syncFile(filePath) {
+  _syncFile(filePath, checkCancelled) {
     const source = this._path(filePath, true);
     if (!source.stat) return { files: 0, indexedEntries: 0, parsedEntries: 0 };
     const { path } = source;
@@ -246,7 +249,7 @@ export class TranscriptIndex {
       const stat = snapshot(fstatSync(fd, { bigint: true }));
       if (!sameFile(stat, source.stat)) throw new Error("source changed before indexing");
       const append = previous && previous.dev === stat.dev && previous.ino === stat.ino && stat.size >= previous.size &&
-        hashRange(fd, previous.size) === previous.sha256;
+        hashRange(fd, previous.size, checkCancelled) === previous.sha256;
       if (previous && !append) this._remove(previous.id);
       let file = append ? previous : undefined;
       if (!file) {
@@ -259,7 +262,8 @@ export class TranscriptIndex {
       const getEntry = this.db.prepare("SELECT 1 FROM entries WHERE fileId=? AND entryId=?");
       const insertEntry = this.db.prepare("INSERT INTO entries(fileId,entryId,parentId,role,entryType,timestamp,byteOffset,byteLength,sha256,searchable) VALUES(?,?,?,?,?,?,?,?,?,?)");
       const insertPosting = this.db.prepare("INSERT INTO postings(rowid,body) VALUES(?,?)");
-      for (const { line, byteOffset } of terminatedRecords(fd, file.parsedBytes, stat.size)) {
+      for (const { line, byteOffset } of terminatedRecords(fd, file.parsedBytes, stat.size, checkCancelled)) {
+        checkCancelled();
         parsedBytes = byteOffset + line.length + 1;
         const text = line.toString("utf8");
         if (!text.trim()) continue;
@@ -289,7 +293,7 @@ export class TranscriptIndex {
         }
         parsedEntries++; leafId = entry.id;
       }
-      const sha256 = hashRange(fd, stat.size);
+      const sha256 = hashRange(fd, stat.size, checkCancelled);
       if (!sameFile(stat, snapshot(fstatSync(fd, { bigint: true }))) || !sameFile(stat, this._path(path).stat)) {
         throw new Error("source changed during indexing; retry sync");
       }
@@ -299,29 +303,33 @@ export class TranscriptIndex {
     } finally { closeSync(fd); }
   }
 
-  sync(files, { skipInvalid = false } = {}) {
+  sync(files, { skipInvalid = false, checkCancelled = uninterrupted } = {}) {
     this._open();
     if (!Array.isArray(files)) throw new Error("sync files must be an array");
     const selected = [...new Set(files)];
     const report = { files: 0, indexedEntries: 0, parsedEntries: 0, removedFiles: 0, skippedFiles: 0, warnings: [] };
+    checkCancelled();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       // A scoped sync preserves other sessions, but never retains missing/unsafe sources.
       for (const file of this.db.prepare("SELECT * FROM files").iterate()) {
+        checkCancelled();
         try { if (this._path(file.path, true).stat) continue; }
         catch { /* Unsafe sources are removed from the derived index. */ }
         this._remove(file.id);
         report.removedFiles++;
       }
       for (const path of selected) {
+        checkCancelled();
         if (skipInvalid) this.db.exec("SAVEPOINT source_file");
         try {
-          const update = this._syncFile(path);
+          const update = this._syncFile(path, checkCancelled);
           report.files += update.files;
           report.indexedEntries += update.indexedEntries;
           report.parsedEntries += update.parsedEntries;
           if (skipInvalid) this.db.exec("RELEASE source_file");
         } catch (error) {
+          checkCancelled();
           const sqliteFailure = error.code === "ERR_SQLITE_ERROR" && (error.errcode & 0xff) !== 19;
           if (!skipInvalid || sqliteFailure) throw error;
           this.db.exec("ROLLBACK TO source_file; RELEASE source_file");
@@ -337,6 +345,7 @@ export class TranscriptIndex {
       if (report.skippedFiles > report.warnings.length) {
         report.warnings.push(`Skipped ${report.skippedFiles - report.warnings.length} other sessions.`);
       }
+      checkCancelled();
       this.db.exec("COMMIT");
       return report;
     } catch (error) {
@@ -366,17 +375,18 @@ export class TranscriptIndex {
     }
   }
 
-  search(options = {}) {
+  search(options = {}, checkCancelled = uninterrupted) {
     this._open();
+    checkCancelled();
     this.db.exec("BEGIN");
     try {
-      const result = this._search(options);
+      const result = this._search(options, checkCancelled);
       this.db.exec("COMMIT"); return result;
     } catch (error) { this.scopeKey = undefined; this.db.exec("ROLLBACK"); throw error; }
   }
 
   _search({ query, mode = "words", limit = 3, sessionFile, leafId, includeBranches = false, roles,
-    maxChars = 6000, aroundEntryId, window = 2, entryOffset } = {}) {
+    maxChars = 6000, aroundEntryId, window = 2, entryOffset } = {}, checkCancelled) {
     this._open();
     if (!["words", "fts", "literal"].includes(mode) || !Number.isInteger(limit) || limit < 1 || limit > 10 ||
         !Number.isInteger(maxChars) || maxChars < 1 || maxChars > MAX_CHARS ||
@@ -401,12 +411,14 @@ export class TranscriptIndex {
     const insert = rebuild ? this.db.prepare("INSERT INTO scope VALUES(?,?)") : undefined;
     const around = [];
     for (const file of rebuild || aroundEntryId ? scopeFiles : []) {
+      checkCancelled();
       const entries = this.db.prepare("SELECT id,entryId,parentId,role,searchable,byteOffset FROM entries WHERE fileId=? ORDER BY byteOffset").all(file.id);
       const byId = new Map(entries.map((entry) => [entry.entryId, entry]));
       const branch = new Set();
       if (rebuild && leafId && !byId.has(leafId) && !state.warnings.length) state.warnings.push("Requested leaf is not indexed; sync the session and retry.");
       for (let current = byId.get(leafId === undefined ? file.leafId : leafId); current && !branch.has(current.entryId); current = byId.get(current.parentId)) branch.add(current.entryId);
       if (insert) for (const entry of entries) {
+        checkCancelled();
         if (entry.searchable && (includeBranches || branch.has(entry.entryId)) && (!roles || roles.includes(entry.role))) {
           insert.run(entry.id, branch.has(entry.entryId) ? 0 : 1);
         }
@@ -449,6 +461,7 @@ export class TranscriptIndex {
     }
     const hydrated = [];
     for (const row of candidates) {
+      checkCancelled();
       const body = this._hydrate(row, state);
       if (!body || (mode === "literal" && !aroundEntryId && !body.text.includes(query))) continue;
       hydrated.push({ row, body });

@@ -90,10 +90,10 @@ Project searches report unreadable and malformed sessions as coverage gaps and
 retain results from healthy sessions. An explicit search of a malformed session
 returns its indexing error.
 
-The worker serializes its own SQLite operations; SQLite transactions protect
-concurrent Pi processes using the same derived database. Cancellation or the
-60-second deadline terminates the worker and leaves the original transcript
-untouched. The next call can start a fresh worker. Database directories must be
+The worker serializes SQLite operations, and SQLite transactions protect
+concurrent Pi processes using the same derived database. Cancellation and the
+60-second deadline reject the affected request. Queued searches can continue
+when the worker reaches its next cancellation check. Database directories must be
 private and owned by the user; symlinked sources and unsafe database paths are
 rejected. Existing group-writable transcripts are accepted only inside a private
 session directory; world-writable sources remain rejected. Search never changes

@@ -53,6 +53,15 @@ export function indexPath(sourceRoot) {
 export function createSearchClient({ sourceRoot, databasePath = indexPath(sourceRoot), timeoutMs = 60000 } = {}) {
   let worker, nextId = 0;
   const pending = new Map();
+  function rejectRequest(id, error) {
+    const item = pending.get(id);
+    if (!item) return;
+    pending.delete(id);
+    Atomics.store(item.cancelled, 0, 1);
+    item.cleanup();
+    item.reject(error);
+    if (!pending.size) worker?.unref();
+  }
   function stop(error = new Error("transcript search worker closed")) {
     const prior = worker; worker = undefined;
     for (const item of pending.values()) { item.cleanup(); item.reject(error); }
@@ -72,7 +81,7 @@ export function createSearchClient({ sourceRoot, databasePath = indexPath(source
       const item = pending.get(message.id);
       if (!item) return;
       if (message.event === "progress") {
-        try { item.progress?.(message); } catch (error) { void stop(error); }
+        try { item.progress?.(message); } catch (error) { rejectRequest(message.id, error); }
         return;
       }
       pending.delete(message.id); item.cleanup();
@@ -95,12 +104,15 @@ export function createSearchClient({ sourceRoot, databasePath = indexPath(source
       const instance = ensureWorker(), id = ++nextId;
       instance.ref();
       return new Promise((resolveResult, reject) => {
-        const abort = () => { void stop(signal.reason ?? new Error("transcript search cancelled")); };
-        const timer = setTimeout(() => { void stop(new Error("transcript search exceeded its 60-second deadline; narrow to the current session")); }, timeoutMs);
-        pending.set(id, { resolve: resolveResult, reject, progress,
+        const cancelled = new Int32Array(new SharedArrayBuffer(4));
+        const abort = () => rejectRequest(id, signal.reason ?? new Error("transcript search cancelled"));
+        const timer = setTimeout(() => rejectRequest(id,
+          new Error(`Transcript search exceeded its ${timeoutMs / 1000}-second deadline. Narrow to the current session.`)), timeoutMs);
+        pending.set(id, { resolve: resolveResult, reject, progress, cancelled,
           cleanup() { clearTimeout(timer); signal?.removeEventListener("abort", abort); } });
         signal?.addEventListener("abort", abort, { once: true });
-        instance.postMessage({ id, params, sessionFile, leafId });
+        try { instance.postMessage({ id, params, sessionFile, leafId, cancelled }); }
+        catch (error) { rejectRequest(id, error); }
       });
     },
     close: stop,
